@@ -111,13 +111,14 @@ unstaged + untracked 变更。
 | `--to <ref>`                       | —    | —               | diff 结束 ref（如 `feature-branch`）。设置后 OCR 计算 `merge-base(from, to)..to`。只传 `--from` 而省略 `--to` 时默认取 `HEAD`（仅评审已提交改动，等价于 `git diff <from>...HEAD`）。                                                                                                                                                |
 | `--commit <sha>`                   | `-c` | —               | 评审单个 commit（相对其父）。                                                                                                                                                                                                                                                                                                       |
 | `--preview`                        | `-p` | `false`         | 运行过滤流水线但跳过 LLM。打印文件列表与排除原因。支持 `--format json`；不支持 `--format sarif`（预览没有已完成的发现可供输出）。                                                                                                                                                                                                   |
+| `--plan`                           | —    | `false`         | 允许 OCR 在本次评审中按需规划，并非每个评审组都会执行规划。                                                                                                                                                                                                                                                                         |
 | `--no-filter`                      | —    | `false`         | 保留所有评审评论，并跳过每个子任务的 `REVIEW_FILTER_TASK` LLM 后处理调用。子任务评审单个文件或一组相关文件。                                                                                                                                                                                                                        |
 | `--resume <session-id>`            | —    | —               | 从之前兼容的区间、单 commit 或工作区评审会话恢复。                                                                                                                                                                                                                                                                                  |
 | `--format <fmt>`                   | `-f` | `text`          | `text`（人类可读）、`json`（机器可读的评论数组）或 `sarif`（用于 GitHub Code Scanning 的 SARIF 2.1.0 报告）。                                                                                                                                                                                                                       |
 | `--output <path>`                  | `-o` | 标准输出        | 将评审结果写入 UTF-8 文件（`-` 表示标准输出）。首次写入时惰性创建文件，运行失败不会截断已有文件；文本格式自动剥离 ANSI 颜色码。                                                                                                                                                                                                     |
 | `--audience <who>`                 | —    | `human`         | `human` 流式输出进度行（`--format` 为 `json`/`sarif` 时输出到 stderr，使 stdout 保持为单个可解析文档）；`agent` 完全抑制进度行，只打印最终摘要 / JSON。                                                                                                                                                                             |
-| `--background <text>`              | `-b` | —               | 注入 plan + main prompt 的可选需求 / 业务上下文。                                                                                                                                                                                                                                                                                   |
-| `--background-file <path>`         | `-B` | —               | 用作评审背景的 Markdown 文件路径。与 `--background` 同时设置时，文件优先，内联文本被忽略。                                                                                                                                                                                                                                          |
+| `--background <text>`              | `-b` | —               | 为评审提供可选的需求或业务背景。                                                                                                                                                                                                                                                                                                    |
+| `--background-file <path>`         | `-B` | —               | 用作评审背景的 Markdown 文件路径。与 `--background` 同时设置时，文件优先，内联文本被忽略。 相对路径以仓库根目录为基准，而不是以当前工作目录为基准。 |
 | `--exclude <patterns>`             | —    | —               | 逗号分隔的 gitignore 风格排除模式；与 `rule.json` 的 excludes 合并。                                                                                                                                                                                                                                                                |
 | `--concurrency <n>`                | —    | `8`             | 并行评审的最大子任务数。                                                                                                                                                                                                                                                                                                            |
 | `--timeout <minutes>`              | —    | `15`            | 每个子任务的时间预算，包括 LLM 调用、工具执行和重试等待。`0` 关闭任务期限，但不关闭请求超时。单次请求超时独立设置：`OCR_LLM_TIMEOUT` 或 provider 的 `timeout_sec`，单位秒（默认 `300`）。按 effort 评审轮数线性缩放（如 low/medium/high 分别为 15/30/45 分钟）。                                                                    |
@@ -254,7 +255,6 @@ diff）。运行结束时 stdout 末尾打印一份摘要：
 [ocr] Skipping image.png — filtered by path/extension rules
 [ocr]   ▶ file_read "src/foo.go"
 [ocr]   ✔ file_read (12ms)
-[ocr] Plan completed for src/foo.go
 …
 
 ─── src/foo.go:42-47 ───
@@ -356,6 +356,15 @@ ocr review --format json | jq .summary   # stdout 是单个 JSON 文档
 
 警告会内联打印；JSON 模式下会加入 `warnings` 数组。可查看
 `manifest.coverage.failed` 了解受影响文件及其失败分类。
+
+**自动化检查。** `complete` 表示文件覆盖情况。即使 `code_comment` 提交被拒绝，
+评审仍可能返回 `status: complete` 和退出码 `0`。即便在同一任务中，后续成功提交的
+也可能是其他问题，不能据此证明之前被拒绝的评审意见已补交。
+
+如果 CI 要求完整覆盖且不允许评论提交失败，请同时检查 `status` 为 `complete`，
+且 `tool_calls.failure_by_tool.code_comment` 为零或该键不存在。可通过
+`tool_calls.failure_details` 查看每次失败的详情。按此策略，单次 `code_search`
+失败本身不会阻止评审通过。
 
 ## `ocr scan`
 
@@ -778,9 +787,7 @@ ocr completion powershell > ocr.ps1
   需求 / PR 描述。
 - 某文件 diff 单独超过 `MAX_TOKENS` 的 80%（默认 `200000`）时，会在调用 LLM 前
   被丢弃。这会记录日志但不会使运行失败。
-- 当一个文件组既没有单个文件的变更行数达到 `PLAN_MODE_LINE_THRESHOLD`（`50`），
-  合计变更行数也没达到 `PLAN_MODE_GROUP_LINE_THRESHOLD`（`100`，仅对多文件组
-  生效）时，plan 阶段会被**自动跳过**。
+- 默认情况下，只有待评审文件至少有 4 个且分组不明确时，`ocr review` 才会请求模型针对全部待评审文件调用一次 `submit_review_groups`。提交失败时使用本地方案。
 
 ## 另见
 
