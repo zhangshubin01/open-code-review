@@ -1,18 +1,12 @@
 name: CI
 
+# Markdown includes go:embed inputs and test fixtures, so let ci-scope.sh inspect the full diff.
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - '**.md'
-      - '**/LICENSE'
-      - '**/.gitignore'
   pull_request:
     branches: [main]
-    paths-ignore:
-      - '**.md'
-      - '**/LICENSE'
-      - '**/.gitignore'
+    types: [opened, synchronize, reopened, closed]
 
 permissions:
   contents: read
@@ -24,6 +18,8 @@ concurrency:
 
 jobs:
   checks:
+    # A close event only supersedes the PR run. All other jobs depend on checks.
+    if: github.event.action != 'closed'
     runs-on: self-hosted
     timeout-minutes: 10
     container:
@@ -242,6 +238,7 @@ jobs:
       options: --cpus=2
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
         include:
           - {goos: linux,   goarch: arm64}
